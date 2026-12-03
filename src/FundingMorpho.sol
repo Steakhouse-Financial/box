@@ -5,12 +5,12 @@ pragma solidity 0.8.28;
 import {IMorpho, Id, MarketParams, Position} from "@morpho-blue/interfaces/IMorpho.sol";
 import "@morpho-blue/libraries/ConstantsLib.sol";
 import {MarketParamsLib} from "@morpho-blue/libraries/MarketParamsLib.sol";
+import {MathLib} from "@morpho-blue/libraries/MathLib.sol";
 import {MorphoBalancesLib} from "@morpho-blue/libraries/periphery/MorphoBalancesLib.sol";
 import {MorphoLib} from "@morpho-blue/libraries/periphery/MorphoLib.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
-import {MathLib} from "./../lib/morpho-blue/src/libraries/MathLib.sol";
 import {FundingBase} from "./FundingBase.sol";
 import {IOracleCallback} from "./interfaces/IFunding.sol";
 import {IOracle} from "./interfaces/IOracle.sol";
@@ -26,13 +26,13 @@ contract FundingMorpho is FundingBase {
     using EnumerableSet for EnumerableSet.AddressSet;
 
     IMorpho public immutable morpho;
-    uint256 public immutable lltvCap; // Maximum LTV/LTTV ration in 18 decimals, e.g. 80e16 for 80%
+    uint256 public immutable lltvCap; // Maximum LTV/LLTV ratio in 18 decimals, in (0, 100e16), e.g. 80e16 for 80%
 
     mapping(bytes32 => bytes) public facilityDataMap; // hash => facility data
 
     constructor(address owner_, address morpho_, uint256 lltvCap_) FundingBase(owner_) {
         require(morpho_ != address(0), ErrorsLib.InvalidAddress());
-        require(lltvCap_ <= 100e16, ErrorsLib.InvalidValue()); // Max 100%
+        require(lltvCap_ < 100e16, ErrorsLib.InvalidValue()); // Strictly below 100%
         require(lltvCap_ > 0, ErrorsLib.InvalidValue()); // Min above 0%
 
         morpho = IMorpho(morpho_);
@@ -163,17 +163,18 @@ contract FundingMorpho is FundingBase {
 
     // ========== POSITION ==========
 
-    /// @dev returns 0 if there is no collateral
+    /// @dev Returns 0 without debt and type(uint256).max with debt but no collateral value
     function ltv(bytes calldata facilityData) public view override returns (uint256) {
         MarketParams memory market = decodeFacilityData(facilityData);
         Id marketId = market.id();
         uint256 borrowedAssets = morpho.expectedBorrowAssets(market, address(this));
+        if (borrowedAssets == 0) return 0;
         uint256 collateralAmount = morpho.collateral(marketId, address(this));
-        if (collateralAmount == 0) return 0;
+        if (collateralAmount == 0) return type(uint256).max;
         require(market.oracle != address(0), ErrorsLib.NoOracleForToken());
         uint256 collateralPrice = IOracle(market.oracle).price();
         uint256 collateralValue = collateralAmount.mulDivDown(collateralPrice, ORACLE_PRICE_SCALE);
-        return (collateralValue == 0) ? 0 : borrowedAssets.wDivUp(collateralValue);
+        return (collateralValue == 0) ? type(uint256).max : borrowedAssets.wDivUp(collateralValue);
     }
 
     function debtBalance(bytes calldata facilityData, IERC20 debtToken) external view override returns (uint256) {
@@ -194,32 +195,9 @@ contract FundingMorpho is FundingBase {
         address asset = oraclesProvider.asset();
         uint256 length = facilitiesSet.length();
         for (uint256 i = 0; i < length; i++) {
-            uint256 facilityNav = 0;
             bytes32 facilityHash = facilitiesSet.at(i);
             MarketParams memory market = decodeFacilityData(facilityDataMap[facilityHash]);
-            uint256 collateralBalance_ = morpho.collateral(market.id(), address(this));
-
-            if (collateralBalance_ == 0) continue; // No debt if no collateral
-
-            if (market.collateralToken == asset) {
-                // RIs are considered to have a price of ORACLE_PRECISION
-                facilityNav += collateralBalance_;
-            } else {
-                IOracle oracle = oraclesProvider.oracles(IERC20(market.collateralToken));
-                facilityNav += collateralBalance_.mulDivDown(oracle.price(), ORACLE_PRICE_SCALE);
-            }
-
-            uint256 debtBalance_ = morpho.expectedBorrowAssets(market, address(this));
-
-            if (market.loanToken == asset) {
-                facilityNav = (facilityNav > debtBalance_) ? facilityNav - debtBalance_ : 0;
-            } else {
-                IOracle oracle = oraclesProvider.oracles(IERC20(market.loanToken));
-                uint256 value = debtBalance_.mulDivUp(oracle.price(), ORACLE_PRICE_SCALE);
-                facilityNav = (facilityNav > value) ? facilityNav - value : 0;
-            }
-
-            nav_ += facilityNav;
+            nav_ += _marketNav(market, asset, oraclesProvider);
         }
         return nav_;
     }
@@ -264,5 +242,32 @@ contract FundingMorpho is FundingBase {
         MarketParams memory market = decodeFacilityData(facilityData);
         Position memory position = morpho.position(market.id(), address(this));
         return position.collateral > 0 || position.borrowShares > 0;
+    }
+
+    function _facilityNav(bytes memory facilityData, IOracleCallback oraclesProvider) internal view override returns (uint256) {
+        return _marketNav(decodeFacilityData(facilityData), oraclesProvider.asset(), oraclesProvider);
+    }
+
+    function _marketNav(MarketParams memory market, address asset, IOracleCallback oraclesProvider) internal view returns (uint256) {
+        uint256 collateralBalance_ = morpho.collateral(market.id(), address(this));
+        if (collateralBalance_ == 0) return 0; // No debt if no collateral
+
+        uint256 facilityNav;
+        if (market.collateralToken == asset) {
+            // RIs are considered to have a price of ORACLE_PRECISION
+            facilityNav = collateralBalance_;
+        } else {
+            IOracle oracle = oraclesProvider.oracles(IERC20(market.collateralToken));
+            facilityNav = collateralBalance_.mulDivDown(oracle.price(), ORACLE_PRICE_SCALE);
+        }
+
+        uint256 debtBalance_ = morpho.expectedBorrowAssets(market, address(this));
+        if (market.loanToken == asset) {
+            return (facilityNav > debtBalance_) ? facilityNav - debtBalance_ : 0;
+        } else {
+            IOracle oracle = oraclesProvider.oracles(IERC20(market.loanToken));
+            uint256 value = debtBalance_.mulDivUp(oracle.price(), ORACLE_PRICE_SCALE);
+            return (facilityNav > value) ? facilityNav - value : 0;
+        }
     }
 }

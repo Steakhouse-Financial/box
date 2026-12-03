@@ -6,8 +6,11 @@ import "@morpho-blue/libraries/ConstantsLib.sol";
 import {MathLib} from "@morpho-blue/libraries/MathLib.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {IFunding, IOracleCallback} from "./interfaces/IFunding.sol";
+import {IOracle} from "./interfaces/IOracle.sol";
+import {ORACLE_PRECISION, PRECISION} from "./libraries/Constants.sol";
 import {ErrorsLib} from "./libraries/ErrorsLib.sol";
 
 /**
@@ -36,12 +39,6 @@ abstract contract FundingBase is IFunding {
      * @dev Required for skimming native currency back to the Box
      */
     receive() external payable {}
-
-    /**
-     * @notice Fallback function to receive native currency
-     * @dev Required for skimming native currency back to the Box
-     */
-    fallback() external payable {}
 
     constructor(address _owner) {
         require(_owner != address(0), ErrorsLib.InvalidAddress());
@@ -113,7 +110,7 @@ abstract contract FundingBase is IFunding {
 
     // ========== COMMON ACTIONS ==========
 
-    function skim(IERC20 token) external override {
+    function skim(IERC20 token) public virtual override {
         require(msg.sender == owner, ErrorsLib.OnlyOwner());
 
         uint256 navBefore = nav(IOracleCallback(owner));
@@ -160,6 +157,70 @@ abstract contract FundingBase is IFunding {
 
     function collateralBalance(IERC20 collateralToken) external view override returns (uint256) {
         return _collateralBalance(collateralToken);
+    }
+
+    /// @dev Whether a non-allocator may repay a facility during winddown: requires positive Box-oracle equity
+    ///      (preventing Box NAV loss even when the protocol oracle diverges, reverts, or is inflated by donations)
+    ///      and protocol ltv <= 100% when available.
+    function isFacilityRepayable(bytes calldata facilityData, IOracleCallback oraclesProvider) external view virtual override returns (bool) {
+        return _isFacilityRepayable(facilityData, oraclesProvider);
+    }
+
+    /// @dev Sums outstanding debt for `debtToken` across facilities that non-allocators may repay during winddown.
+    ///      Returns 0 (without reverting) for tokens with no debt on this module.
+    function repayableDebtBalance(IERC20 debtToken, IOracleCallback oraclesProvider) external view virtual override returns (uint256 totalDebt) {
+        if (_debtBalance(debtToken) == 0) return 0;
+
+        uint256 length = facilitiesSet.length();
+        for (uint256 i; i < length; i++) {
+            bytes memory facilityData = this.facilities(i);
+            try this.debtBalance(facilityData, debtToken) returns (uint256 facDebt) {
+                if (facDebt > 0 && _isFacilityRepayable(facilityData, oraclesProvider)) {
+                    totalDebt += facDebt;
+                }
+            } catch {}
+        }
+    }
+
+    function _isFacilityRepayable(bytes memory facilityData, IOracleCallback oraclesProvider) internal view virtual returns (bool) {
+        try this.ltv(facilityData) returns (uint256 facilityLtv) {
+            if (facilityLtv > PRECISION) return false;
+        } catch {}
+
+        return _facilityNav(facilityData, oraclesProvider) > 0;
+    }
+
+    /// @dev Default per-facility Box-oracle NAV (collateral rounded down minus debt rounded up, floored at 0).
+    ///      Modules may override this to avoid per-token self-calls.
+    function _facilityNav(bytes memory facilityData, IOracleCallback oraclesProvider) internal view virtual returns (uint256) {
+        address asset = oraclesProvider.asset();
+        uint256 collValue;
+        uint256 collLength = collateralTokensSet.length();
+        for (uint256 i; i < collLength; i++) {
+            IERC20 coll = IERC20(collateralTokensSet.at(i));
+            try this.collateralBalance(facilityData, coll) returns (uint256 bal) {
+                if (bal > 0) {
+                    collValue += address(coll) == asset
+                        ? bal
+                        : Math.mulDiv(bal, oraclesProvider.oracles(coll).price(), ORACLE_PRECISION, Math.Rounding.Floor);
+                }
+            } catch {}
+        }
+
+        uint256 debtValue;
+        uint256 debtLength = debtTokensSet.length();
+        for (uint256 i; i < debtLength; i++) {
+            IERC20 debt = IERC20(debtTokensSet.at(i));
+            try this.debtBalance(facilityData, debt) returns (uint256 bal) {
+                if (bal > 0) {
+                    debtValue += address(debt) == asset
+                        ? bal
+                        : Math.mulDiv(bal, oraclesProvider.oracles(debt).price(), ORACLE_PRECISION, Math.Rounding.Ceil);
+                }
+            } catch {}
+        }
+
+        return collValue > debtValue ? collValue - debtValue : 0;
     }
 
     // ========== ENUMERABLE SET GETTERS ==========

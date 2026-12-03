@@ -265,6 +265,12 @@ contract MockFunding is IFunding {
     function nav(IOracleCallback) external pure returns (uint256) {
         return 0;
     }
+    function isFacilityRepayable(bytes calldata, IOracleCallback) external pure returns (bool) {
+        return true;
+    }
+    function repayableDebtBalance(IERC20 token, IOracleCallback) external view returns (uint256) {
+        return debtBalances[token];
+    }
     function ltv(bytes calldata) external pure returns (uint256) {
         return 0;
     }
@@ -538,6 +544,8 @@ contract BoxTest is Test {
         bytes32 salt
     ) public {
         vm.assume(asset_ != address(0));
+        // Mocking decimals() on the console or cheatcode address fails, and the fuzzer finds them in its dictionary
+        assumeNotForgeAddress(asset_);
         vm.assume(owner_ != address(0));
         vm.assume(curator_ != address(0));
         vm.assume(maxSlippage_ <= MAX_SLIPPAGE_LIMIT);
@@ -681,6 +689,21 @@ contract BoxTest is Test {
         assertTrue(success, "ETH transfer should succeed");
 
         assertEq(address(box).balance, balanceBefore + amount, "Box should receive ETH");
+    }
+
+    function testMulticallRevertsOnUnknownSelector() public {
+        bytes memory data = abi.encodeWithSelector(box.setMaxSlippage.selector, 0.005 ether);
+        vm.startPrank(curator);
+        box.submit(data);
+
+        // A misspelled revoke fails the whole batch instead of doing nothing
+        bytes[] memory calls = new bytes[](1);
+        calls[0] = abi.encodeWithSignature("revok(bytes)", data);
+        vm.expectRevert();
+        box.multicall(calls);
+        vm.stopPrank();
+
+        assertGt(box.executableAt(data), 0, "still queued");
     }
 
     /////////////////////////////
@@ -1700,13 +1723,27 @@ contract BoxTest is Test {
     }
 
     IERC20 public flashToken;
-    function onBoxFlash(IERC20 token, uint256, bytes calldata) external {
+    function onBoxFlash(IERC20 token, uint256 amount, bytes calldata data) external {
         require(msg.sender == address(box), "Only Box can call");
         require(token == flashToken, "Only asset token");
+
+        if (data.length > 0) {
+            // Sell the flashed tokens at a loss, buy them back and cover the loss so the flash can be repaid
+            box.deallocate(token, amount, badSwapper, "");
+            box.allocate(token, asset.balanceOf(address(box)), swapper, "");
+            token.safeTransfer(address(box), amount - token.balanceOf(address(box)));
+            return;
+        }
 
         // totalAssets() should return the cached NAV during flash, not revert
         uint256 assetsInFlash = box.totalAssets();
         assertEq(assetsInFlash, 50e18, "totalAssets during flash returns cached value");
+
+        // Deposits and withdrawals revert during flash, so their limits are 0
+        assertEq(box.maxDeposit(feeder), 0, "maxDeposit during flash");
+        assertEq(box.maxMint(feeder), 0, "maxMint during flash");
+        assertEq(box.maxWithdraw(feeder), 0, "maxWithdraw during flash");
+        assertEq(box.maxRedeem(feeder), 0, "maxRedeem during flash");
     }
 
     function testFlashNav() public {
@@ -1738,6 +1775,22 @@ contract BoxTest is Test {
         box.flash(asset, 100e18, "");
 
         assertEq(box.totalAssets(), 50e18, "After flash, total assets is 50e18");
+        assertEq(box.maxWithdraw(feeder), 50e18, "maxWithdraw after flash");
+        assertEq(box.maxDeposit(feeder), type(uint256).max, "maxDeposit after flash");
+    }
+
+    function testSlippageNotTrackedWhenNavIsZero() public {
+        vm.prank(curator);
+        box.setIsAllocator(address(this), true);
+        badSwapper.setSlippage(0.005 ether);
+
+        // Empty Box: the NAV cached by flash is 0
+        assertEq(box.totalAssets(), 0);
+        token1.approve(address(box), 100e18);
+        flashToken = token1;
+        box.flash(token1, 100e18, "swap");
+
+        assertEq(box.accumulatedSlippage(), 0, "no slippage tracked against a zero NAV");
     }
 
     function testFlashWrongToken() public {
@@ -2043,7 +2096,7 @@ contract BoxTest is Test {
         vm.warp(block.timestamp + box.shutdownWarmup());
         assertEq(box.isWinddown(), true);
 
-        vm.expectRevert(ErrorsLib.NotAllowed.selector);
+        vm.expectRevert(ErrorsLib.CannotDuringWinddown.selector);
         box.changeTokenOracle(token1, oracle3);
 
         vm.stopPrank();
@@ -2051,7 +2104,7 @@ contract BoxTest is Test {
         // Check that the curator lost control of change of oracle
         vm.startPrank(curator);
 
-        vm.expectRevert(ErrorsLib.NotAllowed.selector);
+        vm.expectRevert(ErrorsLib.CannotDuringWinddown.selector);
         box.changeTokenOracle(token1, oracle3);
 
         vm.expectRevert(ErrorsLib.CannotDuringWinddown.selector);
@@ -2059,27 +2112,228 @@ contract BoxTest is Test {
 
         vm.stopPrank();
 
-        vm.startPrank(guardian);
-
-        // Guardian can change oracle only after the slippage duration
+        // Nobody can change an oracle after the slippage duration either
         vm.warp(block.timestamp + box.shutdownSlippageDuration());
 
-        vm.expectEmit(true, true, true, true);
-        emit EventsLib.TokenOracleChanged(token1, oracle3);
-        box.changeTokenOracle(token1, oracle3);
-
-        vm.stopPrank();
-
-        // Curator still guardian after wind-down + slippage duration
-        vm.startPrank(curator);
-
-        vm.expectRevert(ErrorsLib.OnlyGuardian.selector);
-        box.changeTokenOracle(token1, oracle3);
-
+        vm.prank(guardian);
         vm.expectRevert(ErrorsLib.CannotDuringWinddown.selector);
-        box.setGuardian(curator);
+        box.changeTokenOracle(token1, oracle3);
 
+        vm.prank(curator);
+        vm.expectRevert(ErrorsLib.CannotDuringWinddown.selector);
+        box.changeTokenOracle(token1, oracle3);
+    }
+
+    function testWinddownRepayOfUnderwaterFacilityOnlyByAllocator() public {
+        OracleMock morphoOracle = new OracleMock();
+        morphoOracle.setPrice(1e36);
+        MarketParams memory mp = MarketParams(address(asset), address(token1), address(morphoOracle), irm, lltv80);
+        morpho.createMarket(mp);
+        morpho.supply(mp, 100e18, 0, address(this), "");
+        bytes memory facilityData = abi.encode(mp);
+
+        vm.prank(curator);
+        box.addFundingFacilityInstant(fundingMorpho, facilityData);
+
+        vm.startPrank(feeder);
+        asset.approve(address(box), 100e18);
+        box.deposit(100e18, feeder);
         vm.stopPrank();
+
+        vm.startPrank(allocator);
+        box.allocate(token1, 80e18, swapper, "");
+        box.pledge(fundingMorpho, facilityData, token1, 80e18);
+        box.borrow(fundingMorpho, facilityData, asset, 40e18);
+        vm.stopPrank();
+
+        vm.prank(guardian);
+        box.shutdown();
+        vm.warp(block.timestamp + box.shutdownWarmup());
+
+        // 1. Healthy on both Box oracle and Morpho oracle: anyone can repay
+        uint256 debtBefore = fundingMorpho.debtBalance(facilityData, asset);
+        vm.prank(nonAuthorized);
+        box.repay(fundingMorpho, facilityData, asset, 10e18);
+        assertApproxEqAbs(fundingMorpho.debtBalance(facilityData, asset), debtBefore - 10e18, 1, "healthy repay");
+
+        // 2. Underwater on both oracles (collateral worth 24 against ~30 debt): non-allocator repay reverts
+        oracle1.setPrice(0.3e36);
+        morphoOracle.setPrice(0.3e36);
+        vm.prank(nonAuthorized);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(fundingMorpho, facilityData, asset, type(uint256).max);
+
+        // 3. Oracle divergence: underwater in Box NAV while Morpho oracle still reports LTV < 100%
+        morphoOracle.setPrice(1e36);
+        assertLt(fundingMorpho.ltv(facilityData), PRECISION, "morpho ltv healthy");
+        vm.prank(nonAuthorized);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(fundingMorpho, facilityData, asset, type(uint256).max);
+
+        // 4. Reverting Morpho oracle while underwater in Box NAV: fail-closed
+        vm.mockCallRevert(address(morphoOracle), abi.encodeWithSelector(IOracle.price.selector), "oracle down");
+        vm.expectRevert();
+        fundingMorpho.ltv(facilityData);
+        vm.prank(nonAuthorized);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(fundingMorpho, facilityData, asset, type(uint256).max);
+
+        // 5. Reverting Morpho oracle while solvent in Box NAV: anyone can repay
+        oracle1.setPrice(1e36);
+        vm.expectRevert();
+        fundingMorpho.ltv(facilityData);
+        debtBefore = fundingMorpho.debtBalance(facilityData, asset);
+        vm.prank(nonAuthorized);
+        box.repay(fundingMorpho, facilityData, asset, 10e18);
+        assertApproxEqAbs(fundingMorpho.debtBalance(facilityData, asset), debtBefore - 10e18, 1, "repaid while morpho ltv reverts");
+        vm.clearMockedCalls();
+
+        // 6. Allocator can still repay the underwater position
+        oracle1.setPrice(0.3e36);
+        morphoOracle.setPrice(0.3e36);
+        vm.prank(allocator);
+        box.repay(fundingMorpho, facilityData, asset, type(uint256).max);
+        assertEq(fundingMorpho.debtBalance(facilityData, asset), 0, "allocator repaid");
+    }
+
+    function testWinddownAllocateAndDeallocateIgnoreUnderwaterOnlyDebt() public {
+        OracleMock marketOracle = new OracleMock();
+        marketOracle.setPrice(1e36);
+        MarketParams memory mp = MarketParams(address(token2), address(token1), address(marketOracle), irm, lltv80);
+        morpho.createMarket(mp);
+        token2.approve(address(morpho), 100e18);
+        morpho.supply(mp, 100e18, 0, address(this), "");
+        bytes memory facilityData = abi.encode(mp);
+
+        vm.startPrank(curator);
+        box.addFundingDebtInstant(fundingMorpho, token2);
+        box.addFundingFacilityInstant(fundingMorpho, facilityData);
+        vm.stopPrank();
+
+        vm.startPrank(feeder);
+        asset.approve(address(box), 100e18);
+        box.deposit(100e18, feeder);
+        vm.stopPrank();
+
+        vm.startPrank(allocator);
+        box.allocate(token1, 80e18, swapper, "");
+        box.pledge(fundingMorpho, facilityData, token1, 80e18);
+        box.borrow(fundingMorpho, facilityData, token2, 40e18);
+        box.deallocate(token2, 20e18, swapper, "");
+        vm.stopPrank();
+
+        assertEq(token2.balanceOf(address(box)), 20e18, "idle token2");
+
+        // Price drop makes the facility underwater on both Box and market oracles
+        oracle1.setPrice(0.3e36);
+        marketOracle.setPrice(0.3e36);
+
+        vm.prank(guardian);
+        box.shutdown();
+        vm.warp(block.timestamp + box.shutdownWarmup());
+        assertTrue(box.isWinddown(), "in winddown");
+        assertGt(fundingMorpho.debtBalance(token2), 0, "underwater token2 debt exists");
+        assertEq(fundingMorpho.repayableDebtBalance(token2, IOracleCallback(address(box))), 0, "no repayable debt");
+
+        // Winddown allocate ignores underwater-only debt
+        vm.prank(nonAuthorized);
+        vm.expectRevert(ErrorsLib.OnlyAllocatorsOrWinddown.selector);
+        box.allocate(token2, 1e18, swapper, "");
+
+        // Idle token2 is not locked in Box by the underwater debt
+        vm.prank(nonAuthorized);
+        box.deallocate(token2, 20e18, swapper, "");
+        assertEq(token2.balanceOf(address(box)), 0, "idle token2 deallocated");
+        assertGt(fundingMorpho.debtBalance(token2), 0, "underwater debt remains");
+    }
+
+    function testWinddownMixedSolventAndUnderwaterNonAssetDebt() public {
+        OracleMock oracleSolvent = new OracleMock();
+        OracleMock oracleUnderwater = new OracleMock();
+        oracleSolvent.setPrice(1e36);
+        oracleUnderwater.setPrice(1e36);
+
+        MarketParams memory marketSolvent = MarketParams(address(token2), address(token1), address(oracleSolvent), irm, lltv80);
+        MarketParams memory marketUnderwater = MarketParams(address(token2), address(token3), address(oracleUnderwater), irm, lltv80);
+        morpho.createMarket(marketSolvent);
+        morpho.createMarket(marketUnderwater);
+
+        token2.approve(address(morpho), 200e18);
+        morpho.supply(marketSolvent, 100e18, 0, address(this), "");
+        morpho.supply(marketUnderwater, 100e18, 0, address(this), "");
+
+        bytes memory fdSolvent = abi.encode(marketSolvent);
+        bytes memory fdUnderwater = abi.encode(marketUnderwater);
+
+        vm.startPrank(curator);
+        box.addTokenInstant(token3, oracle3);
+        box.addFundingCollateralInstant(fundingMorpho, token3);
+        box.addFundingDebtInstant(fundingMorpho, token2);
+        box.addFundingFacilityInstant(fundingMorpho, fdSolvent);
+        box.addFundingFacilityInstant(fundingMorpho, fdUnderwater);
+        vm.stopPrank();
+
+        vm.startPrank(feeder);
+        asset.approve(address(box), 200e18);
+        box.deposit(200e18, feeder);
+        vm.stopPrank();
+
+        vm.startPrank(allocator);
+        box.allocate(token1, 100e18, swapper, "");
+        box.allocate(token3, 80e18, swapper, "");
+        box.pledge(fundingMorpho, fdSolvent, token1, 100e18);
+        box.borrow(fundingMorpho, fdSolvent, token2, 50e18);
+        box.pledge(fundingMorpho, fdUnderwater, token3, 80e18);
+        box.borrow(fundingMorpho, fdUnderwater, token2, 40e18);
+        box.deallocate(token2, 90e18, swapper, "");
+        vm.stopPrank();
+
+        assertEq(token2.balanceOf(address(box)), 0, "no idle token2 at winddown start");
+
+        // token3 drops so marketUnderwater is underwater while marketSolvent remains healthy
+        oracle3.setPrice(0.3e36);
+        oracleUnderwater.setPrice(0.3e36);
+
+        vm.prank(guardian);
+        box.shutdown();
+        vm.warp(block.timestamp + box.shutdownWarmup() + 5 days);
+        assertTrue(box.isWinddown(), "in winddown");
+
+        uint256 solventDebt = fundingMorpho.debtBalance(fdSolvent, token2);
+        uint256 underwaterDebt = fundingMorpho.debtBalance(fdUnderwater, token2);
+        assertGt(solventDebt, 0, "solvent debt");
+        assertGt(underwaterDebt, 0, "underwater debt");
+        assertEq(fundingMorpho.repayableDebtBalance(token2, IOracleCallback(address(box))), solventDebt, "only solvent debt repayable");
+
+        // Winddown allocation cap reflects ONLY solventDebt
+        uint256 timeElapsed = block.timestamp - (box.shutdownTime() + box.shutdownWarmup());
+        uint256 slippageTolerance = timeElapsed < box.shutdownSlippageDuration()
+            ? Math.mulDiv(timeElapsed, MAX_SLIPPAGE_LIMIT, box.shutdownSlippageDuration())
+            : MAX_SLIPPAGE_LIMIT;
+        uint256 neededValue = Math.mulDiv(solventDebt, oracle2.price(), ORACLE_PRECISION, Math.Rounding.Ceil);
+        uint256 cap = Math.mulDiv(neededValue, PRECISION, PRECISION - slippageTolerance, Math.Rounding.Ceil);
+
+        vm.startPrank(nonAuthorized);
+        vm.expectRevert(ErrorsLib.InvalidAmount.selector);
+        box.allocate(token2, cap + 1, swapper, "");
+        box.allocate(token2, cap, swapper, "");
+
+        // Non-allocator cannot repay marketUnderwater, but can close marketSolvent
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(fundingMorpho, fdUnderwater, token2, type(uint256).max);
+
+        box.repay(fundingMorpho, fdSolvent, token2, type(uint256).max);
+        assertEq(fundingMorpho.debtBalance(fdSolvent, token2), 0, "solvent debt closed");
+
+        // Excess token2 (from winddown slippage headroom) can now be deallocated despite unpaid underwater debt
+        uint256 leftover = token2.balanceOf(address(box));
+        assertGt(leftover, 0, "leftover token2 from winddown slippage");
+        assertEq(fundingMorpho.repayableDebtBalance(token2, IOracleCallback(address(box))), 0, "no repayable debt left");
+        box.deallocate(token2, leftover, swapper, "");
+        vm.stopPrank();
+
+        assertEq(token2.balanceOf(address(box)), 0, "leftover token2 deallocated");
+        assertGt(fundingMorpho.debtBalance(fdUnderwater, token2), 0, "underwater debt still open");
     }
 
     /////////////////////////////
@@ -2241,6 +2495,17 @@ contract BoxTest is Test {
         bytes memory data = abi.encodeWithSelector(box.decreaseTimelock.selector, box.setGuardian.selector, 2 days);
 
         vm.expectRevert();
+        box.submit(data);
+
+        vm.stopPrank();
+    }
+
+    function testAbdicatedDecreaseTimelockCannotBeSubmitted() public {
+        vm.startPrank(curator);
+        box.abdicateTimelock(box.decreaseTimelock.selector);
+
+        bytes memory data = abi.encodeWithSelector(box.decreaseTimelock.selector, box.setMaxSlippage.selector, 0);
+        vm.expectRevert(ErrorsLib.FunctionDisabled.selector);
         box.submit(data);
 
         vm.stopPrank();
