@@ -78,10 +78,10 @@ Notice that a Box holder don't need to be a `feeder` to redeem and transfer a Bo
 - `recover` from a shutdown back to normal mode (only before `winddown` begins)  
 
 ### Anyone (during `winddown`)
-- `repay` debt, unless the facility's ltv is above 100% (left to liquidators and allocators)
+- `repay` debt, excluding underwater facilities (no positive Box-oracle equity or protocol `ltv` above 100% — left to liquidators; only allocators can repay them)
 - `depledge` collateral
-- `deallocate` from tokens without a debt balance
-- `allocate` to a token with a debt balance (so the debt balance can be repaid)
+- `deallocate` from tokens with no repayable debt balance (counts only debt of repayable facilities; underwater facilities are excluded)
+- `allocate` to a token with a repayable debt balance (counts only debt of repayable facilities; underwater facilities are excluded)
 - `flash` and `skimFunding`
 
 ## Funding Modules
@@ -100,7 +100,7 @@ Supported modules: **Morpho Blue**, **Aave v3** and **Aave v4**.
 ### Morpho Module
 - `facilityData` encodes Morpho Blue market parameters.  
 - Each module instance is tied to a Morpho instance address.  
-- Borrowing is capped by a max LTV relative to the market’s LLTV.  
+- Borrowing is capped by a max LTV relative to the market’s LLTV (`lltvCap`, in `(0, 1e18)`, strictly below 100%).  
 
 ### Aave v3 Module (`FundingAave`)
 - `facilityData` is always empty (`""`).  
@@ -110,6 +110,7 @@ Supported modules: **Morpho Blue**, **Aave v3** and **Aave v4**.
 - `borrow` and `depledge` are followed by a health guard (skipped without debt): `healthFactor >= ceil(1e36 / lltvCap)`, i.e. `ltv <= liquidationThreshold * lltvCap / 1e18` (Aave v3 on its own lets a position withdraw collateral down to a health factor of exactly 1).  
 - `debtBalance` / `collateralBalance` return 0 for tokens that are not listed on the Aave pool.  
 - `addCollateralToken` / `addDebtToken` only accept listed Aave reserves (non-zero aToken / variable debt token), so an unlisted token cannot make `nav` revert.  
+- `skim` refuses registered collateral aTokens and, when debt is open, cannot leave the position less healthy and below `minHealthFactor`.  
 
 ### Aave v4 Module (`FundingAaveV4`)
 - One module instance = one position (the module address) on one Aave v4 Spoke. Use one module per Spoke.  

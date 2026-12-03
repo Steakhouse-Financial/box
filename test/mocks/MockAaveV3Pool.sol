@@ -5,14 +5,18 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
-/// @notice Non-transferable balance token standing in for an Aave v3 aToken or variable debt token.
+/// @notice Balance token standing in for an Aave v3 aToken (transferable) or variable debt token (non-transferable).
 contract MockAaveV3BalanceToken {
     address public immutable pool;
+    address public immutable underlying;
+    bool public immutable transferable;
     mapping(address account => uint256) public balanceOf;
     uint256 public totalSupply;
 
-    constructor() {
+    constructor(address underlying_, bool transferable_) {
         pool = msg.sender;
+        underlying = underlying_;
+        transferable = transferable_;
     }
 
     function mint(address account, uint256 amount) external {
@@ -25,6 +29,12 @@ contract MockAaveV3BalanceToken {
         require(msg.sender == pool, "only pool");
         balanceOf[account] -= amount;
         totalSupply -= amount;
+    }
+
+    function transfer(address to, uint256 amount) external returns (bool) {
+        require(transferable, "NON_TRANSFERABLE");
+        MockAaveV3Pool(pool).onATokenTransfer(underlying, msg.sender, to, amount);
+        return true;
     }
 }
 
@@ -69,8 +79,8 @@ contract MockAaveV3Pool {
 
     function listReserve(address asset, uint256 price) external returns (address aToken, address variableDebtToken) {
         require(reserves[asset].aToken == address(0), "already listed");
-        aToken = address(new MockAaveV3BalanceToken());
-        variableDebtToken = address(new MockAaveV3BalanceToken());
+        aToken = address(new MockAaveV3BalanceToken(asset, true));
+        variableDebtToken = address(new MockAaveV3BalanceToken(asset, false));
         reserves[asset] = Reserve(aToken, variableDebtToken, uint16(reservesList.length), IERC20Metadata(asset).decimals(), price);
         reservesList.push(asset);
     }
@@ -139,6 +149,24 @@ contract MockAaveV3Pool {
         require(MockAaveV3BalanceToken(r.aToken).balanceOf(msg.sender) != 0, "UNDERLYING_BALANCE_ZERO");
         usingAsCollateral[msg.sender][asset] = useAsCollateral;
         if (!useAsCollateral) _requireHealthFactorAboveOne(msg.sender);
+    }
+
+    function onATokenTransfer(address asset, address from, address to, uint256 amount) external {
+        Reserve memory r = reserves[asset];
+        require(msg.sender == r.aToken, "only aToken");
+        require(to != address(0), "INVALID_TO_ZERO_ADDRESS");
+        MockAaveV3BalanceToken aToken = MockAaveV3BalanceToken(r.aToken);
+        require(aToken.balanceOf(from) >= amount, "INSUFFICIENT_BALANCE");
+
+        uint256 toBalanceBefore = aToken.balanceOf(to);
+        bool wasFromCollateral = usingAsCollateral[from][asset];
+        if (from != to && amount > 0) {
+            aToken.burn(from, amount);
+            aToken.mint(to, amount);
+            if (toBalanceBefore == 0) usingAsCollateral[to][asset] = true;
+            if (aToken.balanceOf(from) == 0) usingAsCollateral[from][asset] = false;
+            if (wasFromCollateral && _isBorrowing(from)) _requireHealthFactorAboveOne(from);
+        }
     }
 
     function setUserEMode(uint8 categoryId) external {

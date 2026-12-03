@@ -111,7 +111,7 @@ contract FundingMorphoTest is Test {
     function testCreation(address owner_, address morpho_, uint256 lltvCap) public {
         vm.assume(owner_ != address(0));
         vm.assume(morpho_ != address(0));
-        vm.assume(lltvCap > 0 && lltvCap <= 1e18);
+        vm.assume(lltvCap > 0 && lltvCap < 1e18);
         FundingMorpho fundingMorphoLocal = new FundingMorpho(owner_, morpho_, lltvCap);
         assertEq(fundingMorphoLocal.owner(), owner_);
         assertEq(address(fundingMorphoLocal.morpho()), morpho_);
@@ -121,6 +121,9 @@ contract FundingMorphoTest is Test {
     function testBadCreation() public {
         vm.expectRevert(ErrorsLib.InvalidValue.selector);
         FundingMorpho fundingMorphoLocal = new FundingMorpho(owner, address(morpho), 101e16);
+
+        vm.expectRevert(ErrorsLib.InvalidValue.selector);
+        fundingMorphoLocal = new FundingMorpho(owner, address(morpho), 100e16);
 
         vm.expectRevert(ErrorsLib.InvalidValue.selector);
         fundingMorphoLocal = new FundingMorpho(owner, address(morpho), 0);

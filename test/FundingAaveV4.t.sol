@@ -1039,6 +1039,29 @@ contract FundingAaveV4Test is FundingAaveV4Fixture {
         assertEq(spoke.getUserSuppliedShares(COLL_A, address(module)), 0);
     }
 
+    function testDepledgeGuardSkippedWithoutDebt() public {
+        _register(module);
+        _pledge(module, collA, 100e18);
+
+        // HF = 0.8e18 * 1e18 * 1e27 / 0.8e45 = 1e18: passes the Spoke (>= 1e18), would fail the module guard (< 1.25e18)
+        spoke.setAccountDataOverride(0.8e18, 1e18, 0.8e45);
+        assertEq(_hf(module), 1e18);
+        vm.prank(owner);
+        module.depledge(EMPTY, collA, 40e18);
+        assertEq(collA.balanceOf(owner), 40e18, "collateral sent to owner");
+        assertEq(module.collateralBalance(EMPTY, collA), 60e18, "remaining collateral");
+
+        // With debt the guard applies and rejects the same override HF
+        spoke.clearAccountDataOverride();
+        _borrow(module, debtB, 1e18);
+        spoke.setAccountDataOverride(0.8e18, 1e18, 0.8e45);
+        vm.prank(owner);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        module.depledge(EMPTY, collA, 10e18);
+        assertEq(module.collateralBalance(EMPTY, collA), 60e18, "collateral unchanged");
+        assertEq(collA.balanceOf(owner), 40e18, "owner balance unchanged");
+    }
+
     /////////////////////////////
     /// EMPTIED COLLATERAL
     /////////////////////////////
@@ -1584,5 +1607,40 @@ contract FundingAaveV4BoxTest is FundingAaveV4Fixture {
         assertEq(m.debtBalance(stranger), 0);
         assertEq(m.debtBalance(IERC20(address(0xdead))), 0);
         assertEq(m.collateralBalance(stranger), 0);
+    }
+
+    function testWinddownUnderwaterRepayBlockedWhenSpokePriceIsZero() public {
+        _open();
+        vm.prank(guardian);
+        box.shutdown();
+        vm.warp(block.timestamp + box.shutdownWarmup() + 1);
+        assertTrue(box.isWinddown());
+
+        // Drop Spoke collateral price to 0 (ltv reverts) and Box oracle price so the position is underwater (200 < 300)
+        spoke.setPrice(COLL_A, 0);
+        boxCollOracle.setPrice(0.4e36);
+
+        vm.expectRevert(MockAaveV4Spoke.InvalidPrice.selector);
+        m.ltv(EMPTY);
+        assertEq(m.nav(box), 0);
+        assertFalse(m.isFacilityRepayable(EMPTY, box));
+        assertEq(m.repayableDebtBalance(debtB, box), 0);
+
+        vm.prank(anyone);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(m, EMPTY, debtB, type(uint256).max);
+        assertEq(m.debtBalance(EMPTY, debtB), 300e18);
+
+        // Once solvent on Box oracles (500 > 300), anyone can repay even while Spoke price is 0 (ltv still reverts)
+        boxCollOracle.setPrice(1e36);
+        vm.expectRevert(MockAaveV4Spoke.InvalidPrice.selector);
+        m.ltv(EMPTY);
+        assertTrue(m.isFacilityRepayable(EMPTY, box));
+        assertEq(m.repayableDebtBalance(debtB, box), 300e18);
+
+        vm.prank(anyone);
+        box.repay(m, EMPTY, debtB, type(uint256).max);
+        assertEq(m.debtBalance(EMPTY, debtB), 0);
+        assertEq(debtB.balanceOf(address(box)), 1_000e18);
     }
 }

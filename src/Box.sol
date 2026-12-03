@@ -383,6 +383,7 @@ contract Box is IBox, ERC20, ReentrancyGuard {
      * @return expected Expected amount of target token based on oracle price
      * @return received Actual amount of target token received from the allocation
      * @dev Enforces slippage protection based on oracle prices
+     * @dev During wind-down, anyone can allocate tokens up to the shortfall for repayable debt
      * @dev During wind-down, slippage tolerance increases over time
      */
     function allocate(
@@ -394,7 +395,8 @@ contract Box is IBox, ERC20, ReentrancyGuard {
         _startNavCache();
 
         bool winddown = isWinddown();
-        require((isAllocator[msg.sender] && !winddown) || (winddown && _debtBalance(token) > 0), ErrorsLib.OnlyAllocatorsOrWinddown());
+        uint256 debtAmount = winddown ? _repayableDebtBalance(token) : 0;
+        require((isAllocator[msg.sender] && !winddown) || (winddown && debtAmount > 0), ErrorsLib.OnlyAllocatorsOrWinddown());
         _requireIsToken(token);
 
         uint256 oraclePrice = oracles[token].price();
@@ -402,7 +404,6 @@ contract Box is IBox, ERC20, ReentrancyGuard {
 
         if (winddown) {
             // Limit allocation to debt shortfall adjusted for slippage tolerance
-            uint256 debtAmount = _debtBalance(token);
             uint256 existingBalance = token.balanceOf(address(this));
             uint256 neededTokens = debtAmount > existingBalance ? debtAmount - existingBalance : 0;
             uint256 neededValue = neededTokens.mulDiv(oraclePrice, ORACLE_PRECISION, Math.Rounding.Ceil);
@@ -440,7 +441,7 @@ contract Box is IBox, ERC20, ReentrancyGuard {
      * @return expected Expected amount of base asset based on oracle price
      * @return received Actual amount of base asset received from the deallocation
      * @dev Enforces slippage protection based on oracle prices
-     * @dev During wind-down, anyone can deallocate tokens with no outstanding debt
+     * @dev During wind-down, anyone can deallocate tokens with no repayable debt
      * @dev During wind-down, the slippage tolerance applies to each amount sold with no cumulative limit, so unwinding
      *      a position levered L times can cost up to L times the tolerance in NAV (about 2L-1 times when the debt
      *      token is not the asset)
@@ -454,7 +455,7 @@ contract Box is IBox, ERC20, ReentrancyGuard {
         _startNavCache();
 
         bool winddown = isWinddown();
-        require((isAllocator[msg.sender] && !winddown) || (winddown && _debtBalance(token) == 0), ErrorsLib.OnlyAllocatorsOrWinddown());
+        require((isAllocator[msg.sender] && !winddown) || (winddown && _repayableDebtBalance(token) == 0), ErrorsLib.OnlyAllocatorsOrWinddown());
         _requireIsToken(token);
 
         uint256 oraclePrice = oracles[token].price();
@@ -610,22 +611,20 @@ contract Box is IBox, ERC20, ReentrancyGuard {
      * @param debtToken Token to repay
      * @param repayAmount Amount to repay (max uint256 = full debt)
      * @dev Transfers tokens from vault to module, reduces debt position
-     * @dev A facility whose debt exceeds its collateral (ltv above 100%) is left to liquidators: only allocators can repay it.
-     *      If the module cannot compute its ltv (e.g. the lending protocol's oracle reverts), anyone can repay it.
+     * @dev A facility without positive Box-oracle equity or with protocol ltv above 100% is left to liquidators: only allocators can repay it.
      */
     function repay(IFunding fundingModule, bytes calldata facilityData, IERC20 debtToken, uint256 repayAmount) external nonReentrant {
         _onlyAllocatorOrWinddown();
         _requireIsFunding(fundingModule);
-        if (!isAllocator[msg.sender]) {
-            try fundingModule.ltv(facilityData) returns (uint256 facilityLtv) {
-                require(facilityLtv <= PRECISION, ErrorsLib.ExcessiveLTV());
-            } catch {}
-        }
 
         uint256 debtAmount = fundingModule.debtBalance(facilityData, debtToken);
 
         if (repayAmount > debtAmount) {
             repayAmount = debtAmount;
+        }
+
+        if (!isAllocator[msg.sender] && repayAmount > 0) {
+            require(fundingModule.isFacilityRepayable(facilityData, IOracleCallback(address(this))), ErrorsLib.ExcessiveLTV());
         }
 
         debtToken.safeTransfer(address(fundingModule), repayAmount);
@@ -1485,15 +1484,14 @@ contract Box is IBox, ERC20, ReentrancyGuard {
     }
 
     /**
-     * @dev Sums outstanding debt for a token across all modules
+     * @dev Sums outstanding debt for a token across facilities that non-allocators may repay during winddown
      * @param debtToken Token to check debt for
-     * @return totalDebt Combined debt balance from all facilities
+     * @return totalDebt Combined repayable debt balance from all modules
      */
-    function _debtBalance(IERC20 debtToken) internal view returns (uint256 totalDebt) {
+    function _repayableDebtBalance(IERC20 debtToken) internal view returns (uint256 totalDebt) {
         uint256 length = fundings.length;
         for (uint256 i; i < length; i++) {
-            IFunding funding = fundings[i];
-            totalDebt += funding.debtBalance(debtToken);
+            totalDebt += fundings[i].repayableDebtBalance(debtToken, IOracleCallback(address(this)));
         }
     }
 }

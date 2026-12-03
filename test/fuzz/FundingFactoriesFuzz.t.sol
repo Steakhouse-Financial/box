@@ -164,7 +164,7 @@ contract FundingFactoriesFuzzTest is Test {
         owner_ = _nonZero(owner_);
         // The constructor does not call Morpho, so any non-zero address is accepted and stored
         morpho_ = localMorpho ? address(morpho) : _nonZero(morpho_);
-        cap = bound(cap, 1, WAD);
+        cap = bound(cap, 1, WAD - 1);
 
         address predicted = _nextAddress(address(morphoFactory));
         vm.expectEmit(true, true, true, true, address(morphoFactory));
@@ -185,8 +185,8 @@ contract FundingFactoriesFuzzTest is Test {
 
     function testFuzz_MorphoFactoryRejectsInvalidParams(address owner_, uint256 cap, uint256 badCap) public {
         owner_ = _nonZero(owner_);
-        cap = bound(cap, 1, WAD);
-        badCap = bound(badCap, WAD + 1, type(uint256).max);
+        cap = bound(cap, 1, WAD - 1);
+        badCap = bound(badCap, WAD, type(uint256).max);
         address predicted = _nextAddress(address(morphoFactory));
         uint256 nonceBefore = vm.getNonce(address(morphoFactory));
 
@@ -196,6 +196,8 @@ contract FundingFactoriesFuzzTest is Test {
         morphoFactory.createFundingMorpho(owner_, address(0), cap);
         vm.expectRevert(ErrorsLib.InvalidValue.selector);
         morphoFactory.createFundingMorpho(owner_, address(morpho), 0);
+        vm.expectRevert(ErrorsLib.InvalidValue.selector);
+        morphoFactory.createFundingMorpho(owner_, address(morpho), WAD);
         vm.expectRevert(ErrorsLib.InvalidValue.selector);
         morphoFactory.createFundingMorpho(owner_, address(morpho), badCap);
 

@@ -308,10 +308,24 @@ contract FundingAaveV4 is FundingBase {
         return false;
     }
 
-    /// @dev The Spoke rebinds the account to the latest risk configuration inside borrow and inside a withdraw of an
-    ///      enabled collateral, so the account data read right after reflects it. Health factor is type(uint256).max without debt.
+    function _facilityNav(bytes memory facilityData, IOracleCallback oraclesProvider) internal view override returns (uint256) {
+        return facilityData.length == 0 ? nav(oraclesProvider) : 0;
+    }
+
+    /// @dev Skipped without debt, so no price is needed to exit a debt-free position.
+    ///      The Spoke rebinds the account to the latest risk configuration inside borrow and inside a withdraw of an
+    ///      enabled collateral, so the account data read right after reflects it.
     function _requireHealthy() internal view {
+        if (!_hasDebt()) return;
         require(spoke.getUserAccountData(address(this)).healthFactor >= minHealthFactor, ErrorsLib.ExcessiveLTV());
+    }
+
+    function _hasDebt() internal view returns (bool) {
+        uint256 length = debtTokensSet.length();
+        for (uint256 i; i < length; i++) {
+            if (_debtBalance(IERC20(debtTokensSet.at(i))) > 0) return true;
+        }
+        return false;
     }
 
     /// @dev The Spoke keeps a fully withdrawn reserve enabled as collateral and keeps pricing it in every health check,

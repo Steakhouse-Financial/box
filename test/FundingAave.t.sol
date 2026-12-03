@@ -16,6 +16,12 @@ import {MockOracle} from "./mocks/MockOracle.sol";
 import {MockOracleProvider} from "./mocks/MockOracleProvider.sol";
 import {MockSwapper} from "./mocks/MockSwapper.sol";
 
+contract PayableOracleProvider is MockOracleProvider {
+    constructor(address asset_) MockOracleProvider(asset_) {}
+
+    receive() external payable {}
+}
+
 /// @dev Module-level tests: the module is owned by a mock oracle provider standing in for the Box.
 contract FundingAaveTest is Test {
     /// @dev 80% of the pool's liquidation threshold of 85%, so the guard caps the position at an ltv of 68%
@@ -382,6 +388,38 @@ contract FundingAaveTest is Test {
         module.skim(aToken);
     }
 
+    function testSkimAllowsEthWhenRegisteredReserveDropsAToken() public {
+        PayableOracleProvider ethOwner = new PayableOracleProvider(address(loan));
+        FundingAave ethModule = new FundingAave(address(ethOwner), IPool(address(pool)), 0, LLTV_CAP);
+        vm.prank(address(ethOwner));
+        ethModule.addCollateralToken(coll);
+
+        pool.setReserveTokens(address(coll), address(0), address(_debtToken(coll)));
+        vm.deal(address(ethModule), 1 ether);
+
+        uint256 balanceBefore = address(ethOwner).balance;
+        vm.prank(address(ethOwner));
+        ethModule.skim(IERC20(address(0)));
+        assertEq(address(ethOwner).balance, balanceBefore + 1 ether, "ETH skimmed to owner");
+        assertEq(address(ethModule).balance, 0, "ETH removed from module");
+    }
+
+    function testSkimUnrelatedTokenAllowedWhenUnderwater() public {
+        _registerAll();
+        _pledge(coll, 100e18);
+        _borrow(loan, 100e18);
+
+        pool.setAssetPrice(address(coll), 1e8);
+        assertLt(_healthFactor(), 1e18, "underwater on pool");
+        assertLt(_healthFactor(), module.minHealthFactor(), "below minHealthFactor");
+
+        unlisted.mint(address(module), 5e18);
+        vm.prank(owner);
+        module.skim(unlisted);
+        assertEq(unlisted.balanceOf(owner), 5e18, "unlisted skimmed to owner");
+        assertEq(unlisted.balanceOf(address(module)), 0, "unlisted removed from module");
+    }
+
     // ========== HEALTH GUARD ==========
 
     /// @dev 100e18 coll at a price of 2 is 200 base units: the pool lends up to 160 (its 80% ltv), the guard stops
@@ -458,6 +496,7 @@ contract FundingAaveBoxTest is Test {
     ERC20MockDecimals internal asset;
     ERC20MockDecimals internal listed; // Aave reserve and Box token
     ERC20MockDecimals internal pt; // Box token that Aave does not list
+    MockOracle internal listedOracle;
     MockSwapper internal swapper;
     Box internal box;
     FundingAave internal module;
@@ -473,10 +512,11 @@ contract FundingAaveBoxTest is Test {
 
         box = new Box(address(asset), owner, curator, "Box", "BOX", 0.01 ether, 1 days, 1 days, 1 days);
         IOracle one = new MockOracle(1e36);
+        listedOracle = new MockOracle(1e36);
 
         swapper = new MockSwapper();
         swapper.setOracle(asset, one);
-        swapper.setOracle(listed, one);
+        swapper.setOracle(listed, listedOracle);
         swapper.setOracle(pt, one);
         asset.mint(address(swapper), 1_000_000e18);
         listed.mint(address(swapper), 1_000_000e18);
@@ -486,7 +526,7 @@ contract FundingAaveBoxTest is Test {
         box.setIsAllocator(allocator, true);
         box.addFeederInstant(address(this));
         box.addTokenInstant(pt, one);
-        box.addTokenInstant(listed, one);
+        box.addTokenInstant(listed, listedOracle);
         vm.stopPrank();
 
         module = new FundingAave(address(box), IPool(address(pool)), 0, LLTV_CAP);
@@ -537,6 +577,37 @@ contract FundingAaveBoxTest is Test {
         assertEq(asset.balanceOf(address(box)), assetBefore + 20e18, "asset back to Box (stranger)");
         assertEq(pt.balanceOf(address(box)), 30e18, "pt sold");
         assertTrue(box.isFunding(module), "module still attached");
+    }
+
+    function _openWinddownPosition() internal {
+        vm.startPrank(curator);
+        box.addFundingInstant(module);
+        box.addFundingFacilityInstant(module, "");
+        box.addFundingCollateralInstant(module, listed);
+        box.addFundingDebtInstant(module, asset);
+        vm.stopPrank();
+
+        vm.startPrank(allocator);
+        box.allocate(listed, 100e18, swapper, "");
+        box.pledge(module, "", listed, 100e18);
+        box.borrow(module, "", asset, 60e18);
+        vm.stopPrank();
+
+        vm.prank(curator);
+        box.shutdown();
+        vm.warp(block.timestamp + box.shutdownWarmup() + 1);
+        assertTrue(box.isWinddown(), "winddown");
+    }
+
+    function _donateUnlistedAToken(uint256 amount) internal returns (address aTokenU) {
+        ERC20MockDecimals unlistedColl = new ERC20MockDecimals(18);
+        (aTokenU, ) = pool.listReserve(address(unlistedColl), 1e8);
+        unlistedColl.mint(stranger, amount);
+        vm.startPrank(stranger);
+        unlistedColl.approve(address(pool), amount);
+        pool.supply(address(unlistedColl), amount, stranger, 0);
+        IERC20(aTokenU).transfer(address(module), amount);
+        vm.stopPrank();
     }
 
     // ========== BRICK SCENARIO ==========
@@ -607,5 +678,59 @@ contract FundingAaveBoxTest is Test {
         box.depledge(module, "", listed, type(uint256).max);
         assertEq(module.collateralBalance("", listed), 0, "collateral withdrawn");
         assertEq(listed.balanceOf(address(box)), 20e18, "collateral back to Box");
+    }
+
+    // ========== WINDDOWN GUARD & DONATIONS ==========
+
+    function testWinddownUnregisteredATokenDonationCannotBypassHealthGuard() public {
+        _openWinddownPosition();
+        address aTokenU = _donateUnlistedAToken(18e18);
+
+        // listed (71) + donated unlistedColl (18) = 89 -> HF = 89 * 0.85 / 60 = 1.2608 >= 1.25; listed alone would be 1.0058 < 1.25
+        vm.startPrank(stranger);
+        box.depledge(module, "", listed, 29e18);
+
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.skimFunding(module, IERC20(aTokenU));
+        vm.stopPrank();
+
+        assertEq(IERC20(aTokenU).balanceOf(address(module)), 18e18, "donated aToken kept in module");
+        assertEq(IERC20(aTokenU).balanceOf(address(box)), 0, "donated aToken not skimmed");
+        (, , , , , uint256 hf) = pool.getUserAccountData(address(module));
+        assertGe(hf, module.minHealthFactor(), "HF remains >= minHealthFactor");
+    }
+
+    function testWinddownSkimDonatedUnregisteredATokenSucceedsAboveMinHf() public {
+        _openWinddownPosition();
+        address aTokenU = _donateUnlistedAToken(10e18);
+
+        // Without the donated aToken, HF = 100 * 0.85 / 60 = 1.4167 >= 1.25
+        vm.prank(stranger);
+        box.skimFunding(module, IERC20(aTokenU));
+
+        assertEq(IERC20(aTokenU).balanceOf(address(module)), 0, "donated aToken skimmed from module");
+        assertEq(IERC20(aTokenU).balanceOf(address(box)), 10e18, "donated aToken sent to Box");
+        (, , , , , uint256 hfAfter) = pool.getUserAccountData(address(module));
+        assertGe(hfAfter, module.minHealthFactor(), "HF remains >= minHealthFactor");
+    }
+
+    function testWinddownUnderwaterRepayBlockedEvenWithDonatedAToken() public {
+        _openWinddownPosition();
+
+        // Position is underwater on both Aave and Box oracles: 100e18 * 0.5 = 50e18 < 60e18 debt
+        pool.setAssetPrice(address(listed), 0.5e8);
+        listedOracle.setPrice(0.5e36);
+        assertEq(module.nav(box), 0, "underwater on Box oracles");
+
+        // Donating 50e18 of an unregistered aToken pulls Aave LTV down to 60 / (50 + 50) = 0.6 <= 1.0
+        _donateUnlistedAToken(50e18);
+        assertEq(module.ltv(""), 0.6e18, "Aave LTV looks healthy");
+        assertFalse(module.isFacilityRepayable("", box), "facility not repayable while underwater");
+        assertEq(module.repayableDebtBalance(asset, box), 0, "no repayable debt");
+
+        vm.prank(stranger);
+        vm.expectRevert(ErrorsLib.ExcessiveLTV.selector);
+        box.repay(module, "", asset, type(uint256).max);
+        assertEq(module.debtBalance("", asset), 60e18, "debt untouched");
     }
 }

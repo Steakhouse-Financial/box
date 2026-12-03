@@ -51,4 +51,6 @@ interface IFunding {
     function debtBalance(IERC20 debtToken) external view returns (uint256);
     function collateralBalance(IERC20 collateralToken) external view returns (uint256);
     function nav(IOracleCallback oraclesProvider) external view returns (uint256);
+    function isFacilityRepayable(bytes calldata facilityData, IOracleCallback oraclesProvider) external view returns (bool);
+    function repayableDebtBalance(IERC20 debtToken, IOracleCallback oraclesProvider) external view returns (uint256);
 }

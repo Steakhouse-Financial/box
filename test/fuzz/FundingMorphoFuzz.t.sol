@@ -123,7 +123,7 @@ contract FundingMorphoFuzzTest is Test {
         uint256 thirdPartyBorrow = _boundLog(rc.thirdPartyBorrow, 0, collateralValue);
         _seedMarket(mp, thirdPartyBorrow + collateralValue + 1, thirdPartyBorrow, bound(rc.seedElapsed, 0, 30 days));
 
-        (IBox box, FundingMorpho module) = _deployBoxWithModule(asset, bound(rc.capSeed, 0.1e18, WAD));
+        (IBox box, FundingMorpho module) = _deployBoxWithModule(asset, bound(rc.capSeed, 0.1e18, WAD - 1));
         vm.startPrank(curator);
         box.addTokenInstant(collateralToken, new MockOracle(_price(rc.boxPriceSeed, collateralToken.decimals(), asset.decimals())));
         if (!rc.loanIsAsset) {
@@ -217,7 +217,7 @@ contract FundingMorphoFuzzTest is Test {
         ERC20MockDecimals collateral2 = nc.collateral2IsAsset ? asset : new ERC20MockDecimals(_decimals(nc.decimalsSeed / 9));
         ERC20MockDecimals loan2 = new ERC20MockDecimals(_decimals(nc.decimalsSeed / 27));
 
-        (IBox box, FundingMorpho module) = _deployBoxWithModule(asset, WAD);
+        (IBox box, FundingMorpho module) = _deployBoxWithModule(asset, WAD - 1);
         vm.startPrank(curator);
         box.addTokenInstant(collateral1, new MockOracle(_price(nc.boxPriceCollateral1, collateral1.decimals(), asset.decimals())));
         if (!nc.collateral2IsAsset) {
@@ -275,27 +275,27 @@ contract FundingMorphoFuzzTest is Test {
     /// @dev Borrow boundary on a position with a fuzzed (possibly zero) accrued debt, then the depledge boundary at the
     /// resulting largest allowed debt
     function testFuzz_GuardBoundaryIsExact(BoundaryCase memory bc) public {
-        (FundingMorpho module, MarketParams memory mp, uint256 lltvCap) = _setUpBoundary(bc);
-        _checkBorrowBoundary(module, mp, lltvCap);
-        _checkDepledgeBoundary(module, mp, lltvCap);
+        (FundingMorpho module, MarketParams memory mp) = _setUpBoundary(bc);
+        _checkBorrowBoundary(module, mp);
+        _checkDepledgeBoundary(module, mp);
     }
 
     /// @dev Depledge boundary at a fuzzed partial debt in [0, largest allowed borrow], with interest accrued on it
     function testFuzz_DepledgeBoundaryAtPartialDebtIsExact(BoundaryCase memory bc) public {
-        (FundingMorpho module, MarketParams memory mp, uint256 lltvCap) = _setUpBoundary(bc);
-        _checkDepledgeBoundary(module, mp, lltvCap);
+        (FundingMorpho module, MarketParams memory mp) = _setUpBoundary(bc);
+        _checkDepledgeBoundary(module, mp);
     }
 
     /// @dev Fuzzed market (decimals, Morpho price, lltv, third-party debt, accrued interest) and module (lltvCap), a fuzzed
     /// pledge, then a fuzzed borrow in [0, largest allowed] followed by more accrued interest
-    function _setUpBoundary(BoundaryCase memory bc) internal returns (FundingMorpho module, MarketParams memory mp, uint256 lltvCap) {
+    function _setUpBoundary(BoundaryCase memory bc) internal returns (FundingMorpho module, MarketParams memory mp) {
         ERC20MockDecimals collateralToken = new ERC20MockDecimals(_decimals(bc.decimalsSeed));
         ERC20MockDecimals loanToken = new ERC20MockDecimals(_decimals(bc.decimalsSeed / 3));
         uint256 price = _price(bc.priceSeed, collateralToken.decimals(), loanToken.decimals());
         uint256 collateral = _boundLog(bc.collateral, 1, _maxCollateral(collateralToken));
         uint256 collateralValue = (collateral * price) / ORACLE_SCALE;
-        // A quarter of the runs use lltvCap = 100%, where Morpho's own LLTV check is the binding one
-        lltvCap = bc.capSeed % 4 == 0 ? WAD : bound(bc.capSeed, 1, WAD);
+        // A quarter of the runs use the largest cap below 100%
+        uint256 lltvCap = bc.capSeed % 4 == 0 ? WAD - 1 : bound(bc.capSeed, 1, WAD - 1);
 
         mp = _createMarket(address(loanToken), address(collateralToken), price, bound(bc.lltvSeed, 0.01e18, WAD - 1));
         module = _directModule(mp, lltvCap);
@@ -312,13 +312,12 @@ contract FundingMorphoFuzzTest is Test {
         }
     }
 
-    function _checkBorrowBoundary(FundingMorpho module, MarketParams memory mp, uint256 lltvCap) internal {
+    function _checkBorrowBoundary(FundingMorpho module, MarketParams memory mp) internal {
         bytes memory fd = abi.encode(mp);
         IERC20 loanToken = IERC20(mp.loanToken);
         Snapshot memory s = _snapshot(module, mp);
         uint256 maxBorrow = _maxBorrow(s);
         Outcome beyond = _borrowOutcome(s, maxBorrow + 1);
-        if (lltvCap == WAD) assertTrue(beyond != Outcome.ExcessiveLtv, "with a 100% cap Morpho's LLTV check binds first");
 
         vm.startPrank(moduleOwner);
         _expectRevert(beyond);
@@ -336,13 +335,12 @@ contract FundingMorphoFuzzTest is Test {
         assertEq(module.ltv(fd), _moduleLtv(borrowed, afterBorrow.collateral, afterBorrow.price), "ltv matches the replica");
     }
 
-    function _checkDepledgeBoundary(FundingMorpho module, MarketParams memory mp, uint256 lltvCap) internal {
+    function _checkDepledgeBoundary(FundingMorpho module, MarketParams memory mp) internal {
         bytes memory fd = abi.encode(mp);
         IERC20 collateralToken = IERC20(mp.collateralToken);
         Snapshot memory s = _snapshot(module, mp);
         uint256 maxDepledge = _maxDepledge(s);
         Outcome beyond = _depledgeOutcome(s, maxDepledge + 1);
-        if (lltvCap == WAD) assertTrue(beyond != Outcome.ExcessiveLtv, "with a 100% cap Morpho's LLTV check binds first");
         if (s.borrowShares == 0) assertEq(maxDepledge, s.collateral, "without debt all the collateral can be withdrawn");
 
         vm.startPrank(moduleOwner);
@@ -809,11 +807,12 @@ contract FundingMorphoFuzzTest is Test {
         return (((collateral * price) / ORACLE_SCALE) * lltv) / WAD >= borrowed;
     }
 
-    /// @dev FundingMorpho `ltv`: 0 without collateral or when the collateral value rounds to 0, else debt / value rounded up
+    /// @dev FundingMorpho `ltv`: 0 without debt, type(uint256).max with debt and no collateral value, else debt / value rounded up
     function _moduleLtv(uint256 borrowed, uint256 collateral, uint256 price) internal pure returns (uint256) {
-        if (collateral == 0) return 0;
+        if (borrowed == 0) return 0;
+        if (collateral == 0) return type(uint256).max;
         uint256 collateralValue = (collateral * price) / ORACLE_SCALE;
-        return collateralValue == 0 ? 0 : _mulDivUp(borrowed, WAD, collateralValue);
+        return collateralValue == 0 ? type(uint256).max : _mulDivUp(borrowed, WAD, collateralValue);
     }
 
     /// @dev Morpho `borrow` (shares rounded up, health, liquidity) then the FundingMorpho guard `ltv <= lltv * lltvCap / 1e18`

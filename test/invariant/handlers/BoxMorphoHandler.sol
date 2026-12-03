@@ -388,7 +388,7 @@ contract BoxMorphoHandler is Test {
     /// @dev Box's winddown cap on an allocation of WETH: the debt shortfall valued at the oracle, grossed up by the current
     ///      winddown slippage tolerance
     function _winddownMaxAllocation() internal view returns (uint256) {
-        uint256 debt = module.debtBalance(weth);
+        uint256 debt = module.repayableDebtBalance(weth, IOracleCallback(address(box)));
         if (debt == 0) return 0;
         uint256 balance = weth.balanceOf(address(box));
         uint256 needed = debt > balance ? debt - balance : 0;

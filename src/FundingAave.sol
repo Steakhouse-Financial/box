@@ -210,15 +210,25 @@ contract FundingAave is FundingBase {
         }
     }
 
-    /// @dev The aToken of a registered collateral is the position itself: it can't be skimmed, even when nav is floored at 0
+    /// @dev The aToken of a registered collateral is the position itself: it can't be skimmed, even when nav is floored at 0.
+    ///      With open debt, skimming cannot leave the position less healthy and below minHealthFactor.
     function skim(IERC20 token) public override {
         require(msg.sender == owner, ErrorsLib.OnlyOwner());
         uint256 length = collateralTokensSet.length();
         for (uint256 i; i < length; i++) {
             (, , , , , , , , address aTokenAddress, , , , , , ) = pool.getReserveData(collateralTokensSet.at(i));
-            require(address(token) != aTokenAddress, ErrorsLib.CannotSkimToken());
+            require(aTokenAddress == address(0) || address(token) != aTokenAddress, ErrorsLib.CannotSkimToken());
+        }
+        bool hasDebt = _hasDebt();
+        uint256 hfBefore;
+        if (hasDebt) {
+            (, , , , , hfBefore) = pool.getUserAccountData(address(this));
         }
         super.skim(token);
+        if (hasDebt) {
+            (, , , , , uint256 hfAfter) = pool.getUserAccountData(address(this));
+            require(hfAfter >= minHealthFactor || hfAfter >= hfBefore, ErrorsLib.ExcessiveLTV());
+        }
     }
 
     // ========== POSITION ==========
@@ -306,6 +316,10 @@ contract FundingAave is FundingBase {
         (uint256 totalCollateralBase, uint256 totalDebtBase, , , , ) = pool.getUserAccountData(address(this));
 
         return totalCollateralBase > 0 || totalDebtBase > 0;
+    }
+
+    function _facilityNav(bytes memory facilityData, IOracleCallback oraclesProvider) internal view override returns (uint256) {
+        return facilityData.length == 0 ? nav(oraclesProvider) : 0;
     }
 
     /// @dev Skipped without debt, like Aave's own withdraw check, so that no price is needed to exit a debt-free position
